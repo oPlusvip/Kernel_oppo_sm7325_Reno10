@@ -1,0 +1,716 @@
+name: Build Reno10 RM Probe3
+on:
+  # 变体：只保留手动触发，避免再叠加定时构建
+  workflow_dispatch:
+
+# Upload Release 报 "Resource not accessible by integration"，是因为 fork 仓库的
+# GITHUB_TOKEN 默认只读（本仓库 default_workflow_permissions=read），这里显式声明写权限。
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile Kernel
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Configure Fast APT Mirror
+        uses: vegardit/fast-apt-mirror.sh@v1
+
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Make Build Environment
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kmod cpio binutils cmake binutils-aarch64-linux-gnu git wget pahole automake flex lzop bison gperf build-essential zip curl zlib1g-dev libxml2-utils bzip2 libbz2-dev libbz2-1.0 libghc-bzlib-dev squashfs-tools pngcrush schedtool dpkg-dev liblz4-tool make optipng maven libssl-dev pwgen libswitch-perl policycoreutils minicom libxml-sax-base-perl libxml-simple-perl bc libc6-dev-i386 libx11-dev lib32z-dev libgl1-mesa-dev xsltproc unzip dwarves device-tree-compiler python3 ccache git-lfs gnupg imagemagick libelf-dev libncurses5-dev libsdl1.2-dev gpart fuse2fs e2fsck-static icu-doc rsync adb fastboot libstdc++6 python-is-python3 gcc-aarch64-linux-gnu
+          mkdir -p kernel
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v6
+        with:
+          repository: miaizhe/Kernel_oppo_sm7325_Reno10
+          path: kernel/msm-5.4
+          fetch-depth: 1
+
+      - name: Checkout Modules Source
+        uses: actions/checkout@v6
+        with:
+          repository: oppo-source/android_kernel_modules_and_devicetree_oppo_sm7325
+          path: temp_modules
+          ref: oppo/sm7325_v_15.0.0_reno10
+
+      - name: Prepare Compiler
+        run: |
+          mkdir -p compiler
+          cd compiler
+          curl -fL "https://github.com/Rancemxn/android_kernel_oppo_sm7325/releases/download/BuildTool/linux-x86-refs_heads_llvm-r383902b-clang-r383902.tar.gz" -o clang-r383902.tar.gz --connect-timeout 30 --retry 5 --retry-delay 5
+          mkdir -p clang-bin
+          tar -xzf clang-r383902.tar.gz -C clang-bin
+          rm clang-r383902.tar.gz
+
+      - name: Handle Dependencies
+        run: |
+          mv temp_modules/vendor ./vendor
+          mv temp_modules/device ./device
+          rm -rf temp_modules
+
+      - name: Set Release Info & Custom Version
+        run: |
+          BUILD_DATE=$(date +%Y%m%d)
+          echo "BUILD_DATE=$BUILD_DATE" >> $GITHUB_ENV
+
+      - name: rekernel
+        run: |
+          cd kernel/msm-5.4
+          curl -LSs "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/refs/heads/mainline/Patches/Rekernel/rekernel_patches.sh" -o rekernel_patches.sh
+          chmod +x rekernel_patches.sh
+          bash rekernel_patches.sh
+          mkdir -p drivers/rekernel
+          curl https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/refs/heads/mainline/Patches/Rekernel/rekernel_extra.patch -o rekernel_extra.patch
+          patch -p1 < rekernel_extra.patch || true
+
+      - name: Inject RM Probe
+        run: |
+          cd kernel/msm-5.4
+          cat >> drivers/virt/haven/hh_rm_iface.c <<'RMPROBE_EOF'
+          /* ================= DSH RM PROBE BEGIN (debug only) ================= */
+          #include <linux/miscdevice.h>
+          #include <linux/fs.h>
+          #include <linux/uaccess.h>
+          #include <linux/random.h>
+          #include <linux/string.h>
+          #include <linux/io.h>
+          #include <linux/mm.h>
+          #include <asm/barrier.h>
+
+          #define RMPROBE_TAG "RMPROBE"
+          #define RMPROBE_MAX_PAYLOAD 512
+
+          static void hh_probe_alloc(u32 want)
+          {
+              struct hh_vm_allocate_resp_payload *resp;
+              struct hh_vm_allocate_req_payload req = {0};
+              size_t size = 0;
+              int reply = 0;
+
+              req.vmid = (hh_vmid_t)want;
+              resp = hh_rm_call(HH_RM_RPC_MSG_ID_CALL_VM_ALLOCATE,
+                        &req, sizeof(req), &size, &reply);
+              if (IS_ERR_OR_NULL(resp)) {
+                  pr_info(RMPROBE_TAG ": alloc want=%u ERR ptr=%ld reply=%d\n",
+                      want, PTR_ERR(resp), reply);
+                  return;
+              }
+              pr_info(RMPROBE_TAG ": alloc want=%u OK reply=%d size=%zu got_vmid=%u\n",
+                  want, reply, size, resp->vmid);
+              kfree(resp);
+          }
+
+          static void hh_probe_start(u32 vmid)
+          {
+              struct hh_vm_start_req_payload req = {0};
+              void *resp;
+              size_t size = 0;
+              int reply = 0;
+
+              req.vmid = (hh_vmid_t)vmid;
+              resp = hh_rm_call(HH_RM_RPC_MSG_ID_CALL_VM_START,
+                        &req, sizeof(req), &size, &reply);
+              pr_info(RMPROBE_TAG ": start vmid=%u err=%d reply=%d size=%zu\n",
+                  vmid, IS_ERR_OR_NULL(resp) ? (int)PTR_ERR(resp) : 0, reply, size);
+              if (!IS_ERR_OR_NULL(resp))
+                  kfree(resp);
+          }
+
+          static void hh_probe_state(u32 vmid)
+          {
+              struct hh_vm_allocate_req_payload req = {0};
+              void *resp;
+              size_t size = 0;
+              int reply = 0;
+              u32 raw = 0;
+
+              req.vmid = (hh_vmid_t)vmid;
+              resp = hh_rm_call(HH_RM_RPC_MSG_ID_CALL_VM_GET_STATE,
+                        &req, sizeof(req), &size, &reply);
+              if (IS_ERR_OR_NULL(resp)) {
+                  pr_info(RMPROBE_TAG ": state vmid=%u ERR reply=%d\n", vmid, reply);
+                  return;
+              }
+              if (size >= 4)
+                  memcpy(&raw, resp, 4);
+              pr_info(RMPROBE_TAG ": state vmid=%u reply=%d size=%zu raw=%08x\n",
+                  vmid, reply, size, raw);
+              kfree(resp);
+          }
+
+          static void hh_probe_setstatus(u32 state, u32 sread, u32 data)
+          {
+              u8 req[4];
+              void *resp;
+              size_t size = 0;
+              int reply = 0;
+
+              req[0] = (u8)state;
+              req[1] = (u8)sread;
+              req[2] = (u8)data;
+              req[3] = (u8)(data >> 8);
+              resp = hh_rm_call(HH_RM_RPC_MSG_ID_CALL_VM_SET_STATUS,
+                        req, sizeof(req), &size, &reply);
+              pr_info(RMPROBE_TAG ": setstatus state=%u sread=%u data=%u reply=%d\n",
+                  state, sread, data, reply);
+              if (!IS_ERR_OR_NULL(resp))
+                  kfree(resp);
+          }
+
+          static void hh_probe_raw(u32 mid, const u8 *payload, size_t len)
+          {
+              void *resp;
+              size_t size = 0;
+              int reply = 0;
+
+              resp = hh_rm_call((hh_rm_msgid_t)mid, (void *)payload, len, &size, &reply);
+              if (IS_ERR_OR_NULL(resp)) {
+                  pr_info(RMPROBE_TAG ": raw mid=%08x len=%zu ptr=%ld reply=%d\n",
+                      mid, len, PTR_ERR(resp), reply);
+                  return;
+              }
+              pr_info(RMPROBE_TAG ": raw mid=%08x len=%zu reply=%d rsize=%zu\n",
+                  mid, len, reply, size);
+              if (size >= 4) {
+                  u32 v = 0;
+
+                  memcpy(&v, resp, 4);
+                  pr_info(RMPROBE_TAG ":   resp32=%08x\n", v);
+              }
+              kfree(resp);
+          }
+
+          static void hh_probe_peek(u64 phys, u32 len)
+          {
+              void *va;
+              u32 i, n;
+
+              if (!len)
+                  len = 16;
+              if (len > 256)
+                  len = 256;
+              n = PAGE_ALIGN(len);
+              va = memremap(phys, n, MEMREMAP_WB);
+              if (!va) {
+                  pr_info(RMPROBE_TAG ": peek phys=%llx len=%u FAILED\n", phys, len);
+                  return;
+              }
+              pr_info(RMPROBE_TAG ": peek phys=%llx len=%u\n", phys, len);
+              for (i = 0; i + 4 <= len; i += 4)
+                  pr_info(RMPROBE_TAG ":   [%llx] %08x\n", phys + i,
+                      *(u32 *)((u8 *)va + i));
+              memunmap(va);
+          }
+
+          static void hh_probe_poke(u64 phys, const u8 *data, u32 len)
+          {
+              void *va;
+              u32 n;
+
+              if (!len)
+                  return;
+              if (len > 256)
+                  len = 256;
+              n = PAGE_ALIGN(len);
+              va = memremap(phys, n, MEMREMAP_WB);
+              if (!va) {
+                  pr_info(RMPROBE_TAG ": poke phys=%llx len=%u FAILED\n", phys, len);
+                  return;
+              }
+              memcpy(va, data, len);
+              dsb(sy);
+              pr_info(RMPROBE_TAG ": poke phys=%llx len=%u first=%08x\n", phys, len,
+                  *(u32 *)va);
+              memunmap(va);
+          }
+
+          static void hh_probe_fill(u64 phys, u32 len, u32 val)
+          {
+              void *va;
+              u32 n, i;
+
+              if (!len)
+                  return;
+              if (len > 0x10000)
+                  len = 0x10000;
+              n = PAGE_ALIGN(len);
+              va = memremap(phys, n, MEMREMAP_WB);
+              if (!va) {
+                  pr_info(RMPROBE_TAG ": fill phys=%llx len=%u FAILED\n", phys, len);
+                  return;
+              }
+              for (i = 0; i < len; i += 4)
+                  *(u32 *)((u8 *)va + i) = val;
+              dsb(sy);
+              pr_info(RMPROBE_TAG ": fill phys=%llx len=%u val=%08x first=%08x\n",
+                  phys, len, val, *(u32 *)va);
+              memunmap(va);
+          }
+
+          static struct file *rmprobe_log;
+          static const char *rmprobe_log_path = "/data/local/tmp/rmfuzz_last.txt";
+
+          static void hh_probe_log_record(u32 mid, const u8 *p, size_t len)
+          {
+              char buf[200];
+              int n;
+              size_t i;
+
+              if (IS_ERR_OR_NULL(rmprobe_log))
+                  return;
+              n = snprintf(buf, sizeof(buf), "mid=%08x len=%zu data=", mid, len);
+              for (i = 0; i < len && i < 48 && n < (int)sizeof(buf) - 4; i++)
+                  n += snprintf(buf + n, sizeof(buf) - n, "%02x", p[i]);
+              n += snprintf(buf + n, sizeof(buf) - n, "\n");
+              if (n > 0) {
+                  kernel_write(rmprobe_log, buf, n, &rmprobe_log->f_pos);
+                  vfs_fsync(rmprobe_log, 0);
+              }
+          }
+
+          static void hh_probe_fuzz(u32 base, u32 mask, u32 count, u32 minlen, u32 maxlen)
+          {
+              u8 *buf;
+              u32 i;
+
+              if (maxlen > RMPROBE_MAX_PAYLOAD)
+                  maxlen = RMPROBE_MAX_PAYLOAD;
+              if (minlen > maxlen)
+                  minlen = maxlen;
+              buf = kmalloc(maxlen ? maxlen : 1, GFP_KERNEL);
+              if (!buf)
+                  return;
+              if (IS_ERR_OR_NULL(rmprobe_log))
+                  rmprobe_log = filp_open(rmprobe_log_path,
+                              O_WRONLY | O_CREAT | O_TRUNC, 0600);
+              pr_info(RMPROBE_TAG ": fuzz start base=%08x mask=%08x count=%u len=%u..%u log=%d\n",
+                  base, mask, count, minlen, maxlen,
+                  IS_ERR_OR_NULL(rmprobe_log) ? -1 : 0);
+              for (i = 0; i < count; i++) {
+                  u32 mid = base | (mask ? (prandom_u32() & mask) : 0);
+                  u32 span = (maxlen > minlen) ? (maxlen - minlen) : 0;
+                  size_t len = minlen + (span ? prandom_u32_max(span + 1) : 0);
+
+                  get_random_bytes(buf, len);
+                  hh_probe_log_record(mid, buf, len);
+                  hh_probe_raw(mid, buf, len);
+              }
+              pr_info(RMPROBE_TAG ": fuzz done count=%u\n", count);
+              kfree(buf);
+          }
+
+          static void hh_probe_fuzzr(u32 base, u32 mask, u32 count, u32 minlen, u32 maxlen)
+          {
+              hh_probe_fuzz(base, mask, count, minlen, maxlen);
+          }
+
+          static void hh_probe_scan(u32 base, u32 count, u32 len, u32 fill)
+          {
+              u8 buf[RMPROBE_MAX_PAYLOAD];
+              u32 i;
+
+              if (len > sizeof(buf))
+                  len = sizeof(buf);
+              memset(buf, (u8)fill, len);
+              pr_info(RMPROBE_TAG ": scan base=%08x count=%u len=%u fill=%02x\n",
+                  base, count, len, (u8)fill);
+              for (i = 0; i < count; i++) {
+                  u32 mid = base + i;
+
+                  hh_probe_log_record(mid, buf, len);
+                  hh_probe_raw(mid, buf, len);
+              }
+              pr_info(RMPROBE_TAG ": scan done\n");
+          }
+
+          static ssize_t rmprobe_write(struct file *filp, const char __user *ubuf,
+                           size_t count, loff_t *ppos)
+          {
+              char cmd[640];
+              u32 a = 0, b = 0, c = 0, d = 0, e = 0;
+              u64 pa = 0;
+
+              if (count == 0 || count >= sizeof(cmd))
+                  return -EINVAL;
+              if (copy_from_user(cmd, ubuf, count))
+                  return -EFAULT;
+              cmd[count] = '\0';
+
+              if (sscanf(cmd, "alloc %u", &a) == 1) {
+                  hh_probe_alloc(a);
+              } else if (sscanf(cmd, "start %u", &a) == 1) {
+                  hh_probe_start(a);
+              } else if (sscanf(cmd, "state %u", &a) == 1) {
+                  hh_probe_state(a);
+              } else if (sscanf(cmd, "setstatus %u %u %u", &a, &b, &c) == 3) {
+                  hh_probe_setstatus(a, b, c);
+              } else if (sscanf(cmd, "fuzz %x %u %u %u", &a, &b, &c, &d) == 4) {
+                  hh_probe_fuzz(a, 0, b, c, d);
+              } else if (sscanf(cmd, "fuzzr %x %x %u %u %u", &a, &b, &c, &d, &e) == 5) {
+                  hh_probe_fuzzr(a, b, c, d, e);
+              } else if (sscanf(cmd, "scan %x %u %u %x", &a, &b, &c, &d) == 4) {
+                  hh_probe_scan(a, b, c, d);
+              } else if (!strncmp(cmd, "raw ", 4)) {
+                  u8 pl[256];
+                  size_t n = 0;
+                  char *p = cmd + 4, *end;
+                  unsigned int byte;
+                  int used;
+
+                  a = (u32)simple_strtoul(p, &end, 16);
+                  p = end;
+                  while (n < sizeof(pl) && sscanf(p, " %2x%n", &byte, &used) == 1) {
+                      pl[n++] = (u8)byte;
+                      p += used;
+                  }
+                  hh_probe_raw(a, pl, n);
+              } else if (sscanf(cmd, "peek %llx %u", &pa, &a) == 2) {
+                  hh_probe_peek(pa, a);
+              } else if (sscanf(cmd, "fill %llx %u %u", &pa, &a, &b) == 3) {
+                  hh_probe_fill(pa, a, b);
+              } else if (!strncmp(cmd, "poke ", 5)) {
+                  u8 pl[256];
+                  size_t n = 0;
+                  char *p = cmd + 5, *end;
+                  unsigned int byte;
+                  int used;
+
+                  pa = (u64)simple_strtoull(p, &end, 16);
+                  p = end;
+                  while (n < sizeof(pl) && sscanf(p, " %2x%n", &byte, &used) == 1) {
+                      pl[n++] = (u8)byte;
+                      p += used;
+                  }
+                  hh_probe_poke(pa, pl, (u32)n);
+              } else {
+                  pr_info(RMPROBE_TAG ": unknown cmd '%s'\n", cmd);
+              }
+              return count;
+          }
+
+          static const struct file_operations rmprobe_fops = {
+              .owner = THIS_MODULE,
+              .write = rmprobe_write,
+          };
+
+          static struct miscdevice rmprobe_dev = {
+              .minor = MISC_DYNAMIC_MINOR,
+              .name  = "rmprobe",
+              .fops  = &rmprobe_fops,
+          };
+
+          static int __init hh_rmprobe_init(void)
+          {
+              int ret = misc_register(&rmprobe_dev);
+
+              pr_info(RMPROBE_TAG ": init ret=%d\n", ret);
+              return ret;
+          }
+          late_initcall(hh_rmprobe_init);
+          /* ================= DSH RM PROBE END ================= */
+          RMPROBE_EOF
+          grep -c 'RMPROBE' drivers/virt/haven/hh_rm_iface.c
+          grep -c 'DSH RM PROBE BEGIN' drivers/virt/haven/hh_rm_iface.c
+
+      - name: Compile Kernel
+        run: |
+          export PATH="$(pwd)/compiler/clang-bin/bin:$PATH"
+          export CROSS_COMPILE="aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="arm-linux-androideabi-"
+          export CLANG_TRIPLE="aarch64-linux-gnu-"
+          export CLANG_PATH="$(pwd)/compiler/clang-bin/bin"
+          export ARCH="arm64"
+          export SUBARCH="arm64"
+
+          cd kernel/msm-5.4
+
+          echo "添加docker补丁中"
+          rm fs/overlayfs/util.c
+          curl -LSs "https://github.com/miaizhe/Kernel_oppo_sm7325_Reno10/releases/download/boot/util.c" -o fs/overlayfs/util.c
+          rm kernel/module.c
+          curl -LSs "https://github.com/miaizhe/Kernel_oppo_sm7325_Reno10/releases/download/boot/module.c" -o kernel/module.c
+          rm arch/arm64/configs/Reno10-Docker_defconfig
+          curl -LSs "https://github.com/miaizhe/Kernel_oppo_sm7325_Reno10/releases/download/boot/Reno10-Docker_defconfig" -o arch/arm64/configs/Reno10-Docker_defconfig
+          rm include/linux/sched/user.h
+          curl -LSs https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/refs/heads/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_3_4_5.patch -o 001.GKI-below-6.12-fix_sysvipc_kabi_3_4_5.patch
+          curl -LSs https://github.com/miaizhe/Kernel_oppo_sm7325_Reno10/releases/download/boot/user.h -o include/linux/sched/user.h
+          patch -p1 < 001.GKI-below-6.12-fix_sysvipc_kabi_3_4_5.patch
+          echo "添加docker补丁完成"
+
+          # ==== 接入 LZ4KD（华为）zram 压缩算法 ====
+          # 关键：只往 drivers/block/zram/zcomp.c 的 backends[] 里加一项，绝不要整体覆盖 zcomp.c。
+          # 本内核开了 CONFIG_CONT_PTE_HUGEPAGE_64K_ZRAM，OPPO 的 zcomp.h 声明的是
+          #   struct zcomp *zcomp_create(const char *comp, bool is_thp_comp);
+          # 而 sm8250 那份 zcomp.c 是单参数版本，整体覆盖会直接编译报
+          #   error: conflicting types for 'zcomp_create'
+          echo "正在接入 LZ4KD 压缩算法..."
+          LZ4KD_URL="https://raw.githubusercontent.com/liyafe1997/kernel_xiaomi_sm8250_mod/master"
+          mkdir -p lib/lz4kd
+          for f in Makefile lz4kd_encode.c lz4kd_decode.c lz4kd_private.h lz4kd_encode_private.h; do
+            curl -fsSL "$LZ4KD_URL/lib/lz4kd/$f" -o "lib/lz4kd/$f" || { echo "::error::下载 lib/lz4kd/$f 失败"; exit 1; }
+          done
+          curl -fsSL "$LZ4KD_URL/include/linux/lz4kd.h" -o include/linux/lz4kd.h || { echo "::error::下载 include/linux/lz4kd.h 失败"; exit 1; }
+          curl -fsSL "$LZ4KD_URL/crypto/lz4kd.c" -o crypto/lz4kd.c || { echo "::error::下载 crypto/lz4kd.c 失败"; exit 1; }
+          grep -qm1 '^/\*' crypto/lz4kd.c || { echo "::error::crypto/lz4kd.c 内容异常"; exit 1; }
+          grep -qm1 '^/\*' lib/lz4kd/lz4kd_encode.c || { echo "::error::lib/lz4kd/lz4kd_encode.c 内容异常"; exit 1; }
+
+          # Makefile 注册（重复写入会重复编译，先判断）
+          grep -q 'CONFIG_CRYPTO_LZ4KD' crypto/Makefile || echo 'obj-$(CONFIG_CRYPTO_LZ4KD) += lz4kd.o' >> crypto/Makefile
+          grep -q 'CONFIG_LZ4KD_COMPRESS' lib/Makefile || echo 'obj-$(CONFIG_LZ4KD_COMPRESS) += lz4kd/' >> lib/Makefile
+          grep -q 'CONFIG_LZ4KD_DECOMPRESS' lib/Makefile || echo 'obj-$(CONFIG_LZ4KD_DECOMPRESS) += lz4kd/' >> lib/Makefile
+
+          # Kconfig 注册：crypto/Kconfig 末尾是 "endif # if CRYPTO"，
+          # 直接追加会落到 if CRYPTO 外面，所以插到 config CRYPTO_LZ4HC 之前。
+          if ! grep -q 'config CRYPTO_LZ4KD' crypto/Kconfig; then
+            python3 - <<'PY'
+          p = "crypto/Kconfig"
+          s = open(p, encoding="utf-8").read()
+          block = ("config CRYPTO_LZ4KD\n"
+                   "\ttristate \"LZ4KD compression algorithm\"\n"
+                   "\tselect CRYPTO_ALGAPI\n"
+                   "\tselect LZ4KD_COMPRESS\n"
+                   "\tselect LZ4KD_DECOMPRESS\n"
+                   "\thelp\n"
+                   "\t  This is the LZ4KD algorithm.\n\n")
+          anchor = "config CRYPTO_LZ4HC\n"
+          if anchor not in s:
+              raise SystemExit("crypto/Kconfig: CRYPTO_LZ4HC not found")
+          s = s.replace(anchor, block + anchor, 1)
+          open(p, "w", encoding="utf-8").write(s)
+          print("crypto/Kconfig: CRYPTO_LZ4KD inserted")
+          PY
+          fi
+          if ! grep -q 'config LZ4KD_COMPRESS' lib/Kconfig; then
+            printf 'config LZ4KD_COMPRESS\n\ttristate\n\nconfig LZ4KD_DECOMPRESS\n\ttristate\n' >> lib/Kconfig
+          fi
+
+          # 只给 zram 的 backends[] 增加 lz4kd，保留 OPPO 原本的 THP / hybridswap 实现
+          if ! grep -q '"lz4kd"' drivers/block/zram/zcomp.c; then
+            python3 - <<'PY'
+          p = "drivers/block/zram/zcomp.c"
+          s = open(p, encoding="utf-8").read()
+          anchor = '#if IS_ENABLED(CONFIG_CRYPTO_LZ4HC)\n\t"lz4hc",\n#endif\n'
+          if anchor not in s:
+              raise SystemExit("zcomp.c: lz4hc backend block not found")
+          s = s.replace(anchor, '#if IS_ENABLED(CONFIG_CRYPTO_LZ4KD)\n\t"lz4kd",\n#endif\n' + anchor, 1)
+          open(p, "w", encoding="utf-8").write(s)
+          print("zcomp.c: lz4kd backend registered")
+          PY
+          fi
+
+          # 移除内核源码里预装的 KernelSU 引用（本工作流不再内置 root，配合 APatch）
+          sed -i '/kernelsu/d' drivers/Kconfig drivers/Makefile
+
+          # 1. 生成默认配置
+          make O=out CC="clang" LLVM=1 Reno10-Docker_defconfig
+
+          # ==== 修复 TWRP 无法解密 data：恢复 Android FBE v2 密钥体系 ====
+          echo "正在恢复 FBE v2 解密所需的内核密钥与加密功能..."
+          ./scripts/config --file out/.config --enable CONFIG_KEYS
+          ./scripts/config --file out/.config --enable CONFIG_KEYS_COMPAT
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_HMAC
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_SHA512
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_CTS
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_AES
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_XTS
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_CBC
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_ECB
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_CTR
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_SHA256
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_SHA1
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_AES_ARM64_CE
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_SHA256_ARM64
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_CRYPTD
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_GCM
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_GHASH
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_ESSIV
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_CCM
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_CMAC
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_DRBG
+
+          # ==== 启用 LZ4KD 作为 zram 压缩算法 ====
+          ./scripts/config --file out/.config --enable CONFIG_CRYPTO_LZ4KD
+          # 注：zram 默认算法仍为 lz4；刷入后在设备侧执行
+          # echo lz4kd > /sys/block/zram0/comp_algorithm 即可切到 lz4kd（或写进 init.rc）
+
+          # 2. 注入 Kali NetHunter 所需功能
+          echo "正在注入 Kali NetHunter 所需功能..."
+          # --- Chroot 支持 ---
+          ./scripts/config --file out/.config --enable CONFIG_NAMESPACES
+          ./scripts/config --file out/.config --enable CONFIG_UTS_NS
+          ./scripts/config --file out/.config --enable CONFIG_IPC_NS
+          ./scripts/config --file out/.config --enable CONFIG_PID_NS
+          ./scripts/config --file out/.config --enable CONFIG_NET_NS
+          ./scripts/config --file out/.config --enable CONFIG_DEVPTS_MULTIPLE_INSTANCES
+
+          # --- USB Gadget / HID 攻击支持 (BadUSB) ---
+          ./scripts/config --file out/.config --enable CONFIG_USB_GADGET
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_F_HID
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_F_FS
+
+          # --- WiFi 监听与注入模式支持 ---
+          ./scripts/config --file out/.config --enable CONFIG_CFG80211
+          ./scripts/config --file out/.config --enable CONFIG_MAC80211
+          ./scripts/config --file out/.config --enable CONFIG_MAC80211_MESH
+
+          # --- 文件系统支持 ---
+          ./scripts/config --file out/.config --enable CONFIG_SQUASHFS
+          ./scripts/config --file out/.config --enable CONFIG_SQUASHFS_XATTR
+          ./scripts/config --file out/.config --enable CONFIG_SQUASHFS_ZLIB
+
+          # --- 网络过滤 ---
+          ./scripts/config --file out/.config --enable CONFIG_NETFILTER
+          ./scripts/config --file out/.config --enable CONFIG_NF_NAT
+
+          # 3. Docker 相关配置
+          echo "正在应用 Docker 相关配置..."
+
+          # ==== Enable namespaces for Droidspaces ====
+          ./scripts/config --file out/.config \
+            -e CONFIG_USER_NS \
+            -e CONFIG_PID_NS \
+            -e CONFIG_IPC_NS \
+            -e CONFIG_CHECKPOINT_RESTORE \
+            -e CONFIG_SYSVIPC \
+            -e CONFIG_KPROBES \
+            -e CONFIG_TMPFS_POSIX_ACL \
+            -e CONFIG_TMPFS_XATTR
+
+          ./scripts/config --file out/.config --enable CONFIG_CGROUP_PIDS
+          ./scripts/config --file out/.config --enable CONFIG_CGROUP_IO
+          ./scripts/config --file out/.config --enable CONFIG_CPUSETS
+          ./scripts/config --file out/.config --enable CONFIG_MEMCG
+          ./scripts/config --file out/.config --enable CONFIG_DEVTMPFS
+          ./scripts/config --file out/.config --enable CONFIG_DEVTMPFS_MOUNT
+          ./scripts/config --file out/.config --enable CONFIG_OVERLAY_FS
+
+          # --- 补充 NetHunter Full 所需功能 ---
+          # USB 全功能 (ADB/串口/ECM/NCM/RNDIS/DWC3)
+          ./scripts/config --file out/.config --enable CONFIG_USB_ACM
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_ACM
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_SERIAL
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_ECM
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_NCM
+          ./scripts/config --file out/.config --enable CONFIG_USB_CONFIGFS_RNDIS
+          ./scripts/config --file out/.config --enable CONFIG_USB_DWC3
+
+          # NAT / 转发
+          ./scripts/config --file out/.config --enable CONFIG_NF_CONNTRACK
+          ./scripts/config --file out/.config --enable CONFIG_NF_CONNTRACK_IPV4
+          ./scripts/config --file out/.config --enable CONFIG_NETFILTER_XTABLES
+          ./scripts/config --file out/.config --enable CONFIG_IP_NF_IPTABLES
+          ./scripts/config --file out/.config --enable CONFIG_IP_NF_FILTER
+          ./scripts/config --file out/.config --enable CONFIG_IP_NF_NAT
+          ./scripts/config --file out/.config --enable CONFIG_IP_NF_TARGET_MASQUERADE
+          ./scripts/config --file out/.config --enable CONFIG_NF_NAT_MASQUERADE
+          ./scripts/config --file out/.config --enable CONFIG_IP_ADVANCED_ROUTER
+          ./scripts/config --file out/.config --enable CONFIG_IP_ROUTE_MULTIPATH
+          # 桥接
+          ./scripts/config --file out/.config --enable CONFIG_BRIDGE
+          ./scripts/config --file out/.config --enable CONFIG_BRIDGE_NETFILTER
+
+          # 模块加载
+          ./scripts/config --file out/.config --enable CONFIG_MODULES
+          ./scripts/config --file out/.config --enable CONFIG_MODULE_UNLOAD
+          ./scripts/config --file out/.config --enable CONFIG_FW_LOADER
+
+          # Cgroup 完整
+          ./scripts/config --file out/.config --enable CONFIG_CGROUPS
+
+          # 抓包
+          ./scripts/config --file out/.config --enable CONFIG_PACKET
+
+          # --- 无线框架补充 (WLAN 监听前置) ---
+          ./scripts/config --file out/.config --enable CONFIG_WIRELESS
+          ./scripts/config --file out/.config --enable CONFIG_WIRELESS_EXT
+          ./scripts/config --file out/.config --enable CONFIG_NL80211_TESTMODE
+
+          # --- 路由与 QoS (流量整形/抓包辅助) ---
+          ./scripts/config --file out/.config --enable CONFIG_IP_ADVANCED_ROUTER
+          ./scripts/config --file out/.config --enable CONFIG_NET_SCHED
+
+          # --- IPv6 NAT 全链路 (渗透测试常需 IPv6) ---
+          ./scripts/config --file out/.config --enable CONFIG_IPV6
+          ./scripts/config --file out/.config --enable CONFIG_NF_CONNTRACK_IPV6
+          ./scripts/config --file out/.config --enable CONFIG_NF_NAT_IPV6
+          ./scripts/config --file out/.config --enable CONFIG_IP6_NF_IPTABLES
+          ./scripts/config --file out/.config --enable CONFIG_IP6_NF_FILTER
+          ./scripts/config --file out/.config --enable CONFIG_IP6_NF_NAT
+          ./scripts/config --file out/.config --enable CONFIG_IP6_NF_TARGET_MASQUERADE
+
+          # --- nftables 核心 (Kali 新版默认防火墙/流量控制) ---
+          ./scripts/config --file out/.config --enable CONFIG_NF_TABLES
+          ./scripts/config --file out/.config --enable CONFIG_NF_TABLES_IPV4
+          ./scripts/config --file out/.config --enable CONFIG_NF_TABLES_IPV6
+          ./scripts/config --file out/.config --enable CONFIG_NF_TABLES_INET
+          ./scripts/config --file out/.config --enable CONFIG_NF_TABLES_NETDEV
+          ./scripts/config --file out/.config --enable CONFIG_NFT_CT
+          ./scripts/config --file out/.config --enable CONFIG_NFT_NAT
+          ./scripts/config --file out/.config --enable CONFIG_NFT_MASQ
+          ./scripts/config --file out/.config --enable CONFIG_NFT_REDIR
+          ./scripts/config --file out/.config --enable CONFIG_NFT_COUNTER
+          ./scripts/config --file out/.config --enable CONFIG_NFT_LOG
+          ./scripts/config --file out/.config --enable CONFIG_NFT_LIMIT
+
+          # --- 流量标记 MANGLE / MARK (部分攻击工具依赖) ---
+          ./scripts/config --file out/.config --enable CONFIG_IP_NF_MANGLE
+          ./scripts/config --file out/.config --enable CONFIG_NETFILTER_XT_TARGET_MARK
+
+          # --- 文件系统补充 (挂载 Kali ISO / F2FS) ---
+          ./scripts/config --file out/.config --enable CONFIG_ISO9660_FS
+          ./scripts/config --file out/.config --enable CONFIG_UDF_FS
+          ./scripts/config --file out/.config --enable CONFIG_F2FS_FS
+
+          # --- 蓝牙子系统 & VHCI 支持 (修复 BlueBinder /dev/vhci 缺失) ---
+          ./scripts/config --file out/.config --enable CONFIG_BT
+          ./scripts/config --file out/.config --enable CONFIG_BT_HCIVHCI
+          ./scripts/config --file out/.config --enable CONFIG_BT_BREDR
+          ./scripts/config --file out/.config --enable CONFIG_BT_LE
+          ./scripts/config --file out/.config --enable CONFIG_BT_RFCOMM
+          ./scripts/config --file out/.config --enable CONFIG_BT_HIDP
+          # 串口蓝牙驱动
+          ./scripts/config --file out/.config --enable CONFIG_BT_HCIUART
+          ./scripts/config --file out/.config --enable CONFIG_BT_HCIUART_H4
+          ./scripts/config --file out/.config --enable CONFIG_BT_HCIUART_LL
+          # USB 蓝牙驱动 (兼容外接)
+          ./scripts/config --file out/.config --enable CONFIG_BT_HCIBTUSB
+
+          # 4. 自动填充新增 config 的默认值（避免 syncconfig 交互式卡住）
+          make O=out CC="clang" LLVM=1 olddefconfig
+          # 5. 开始编译
+          make O=out CC="clang" LLVM=1 -j2
+
+          # ==== 编译后校验 LZ4KD 是否真的进了内核 ====
+          grep -q '^#define CONFIG_CRYPTO_LZ4KD 1' out/include/generated/autoconf.h \
+            || { echo "::error::CONFIG_CRYPTO_LZ4KD 没有生效（被 Kconfig 依赖裁掉）"; grep -n LZ4KD out/.config || true; exit 1; }
+          echo "LZ4KD 自检："
+          echo "  zcomp.o 里 lz4kd 出现次数: $(grep -ac 'lz4kd' out/drivers/block/zram/zcomp.o 2>/dev/null || true)"
+          echo "  Image   里 lz4kd 出现次数: $(grep -ac 'lz4kd' out/arch/arm64/boot/Image 2>/dev/null || true)"
+          ls -l out/drivers/block/zram/ 2>/dev/null | head -8 || true
+          grep -aq 'lz4kd' out/arch/arm64/boot/Image || echo "::warning::Image 里没搜到 lz4kd 字符串（需人工确认）"
+          echo "LZ4KD 已编入内核，刷入后可执行：echo lz4kd > /sys/block/zram0/comp_algorithm"
+
+      - name: Pack Kernel Image Only
+        run: |
+          cd kernel/msm-5.4
+          ls -l out/arch/arm64/boot/Image
+          xz -T0 -9 -k -f out/arch/arm64/boot/Image
+          ls -l out/arch/arm64/boot/Image.xz
+          grep -ac 'RMPROBE' out/arch/arm64/boot/Image || true
+
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v6
+        with:
+          name: Reno10_RMProbe3_Image
+          path: kernel/msm-5.4/out/arch/arm64/boot/Image.xz
+          retention-days: 5
